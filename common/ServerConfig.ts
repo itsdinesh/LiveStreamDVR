@@ -379,6 +379,20 @@ export const settingsFields = createSettingsFields({
         default: false,
         help: "Capture to saved_vods if any of the capture methods fail",
     },
+    "capture.restart_on_cutoff": {
+        group: "Capture",
+        text: "Restart recording if capture cuts off while live",
+        type: "boolean",
+        default: true,
+        help: "If the capture process stops (e.g. streamer network hiccup) but the channel is still live, finalize this recording and start another one automatically",
+    },
+    "capture.restart_on_cutoff_max": {
+        group: "Capture",
+        text: "Maximum automatic restarts per live stream",
+        type: "number",
+        default: 10,
+        help: "Safety limit to prevent endless restart loops if live status cannot be confirmed",
+    },
 
     "capture.twitch-api-header": {
         group: "Capture",

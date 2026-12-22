@@ -2916,6 +2916,45 @@ export class BaseVOD {
             this.issueFixes["not_remuxed"] = true;
         }
 
+        // if finalized and has converted file, delete the leftover .ts file
+        if (
+            this.is_finalized &&
+            !this.issueFixes["leftover_ts"]
+        ) {
+            const channel = this.getChannel();
+            const containerExt =
+                channel &&
+                    channel.quality &&
+                    channel.quality[0] === "audio_only"
+                    ? Config.AudioContainer
+                    : Config.getInstance().cfg("vod_container", "mp4");
+            const inFile = path.join(
+                this.directory,
+                `${this.basename}.ts`
+            );
+            const outFile = path.join(
+                this.directory,
+                `${this.basename}.${containerExt}`
+            );
+            if (fs.existsSync(inFile) && fs.existsSync(outFile) && fs.statSync(outFile).size > 0) {
+                console.log(
+                    chalk.bgRed.whiteBright(
+                        `🛠️ [${source}] ${this.basename} is finalized and has converted file, but leftover ts file exists. Deleting leftover ts file.`
+                    )
+                );
+                try {
+                    fs.unlinkSync(inFile);
+                    this.issueFixCount++;
+                    await this.saveJSON("fix leftover ts");
+                    this.issueFixes["leftover_ts"] = true;
+                    return false;
+                } catch (error) {
+                    console.error(`Failed to delete leftover ts file ${inFile}:`, error);
+                }
+            }
+            this.issueFixes["leftover_ts"] = true;
+        }
+
         // if no ended_at set
         if (
             this.is_finalized &&

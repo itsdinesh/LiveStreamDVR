@@ -795,14 +795,58 @@ export class BaseAutomator {
     }
 
     /**
+     * Check whether the stream is still live after a capture process exited.
+     * Prefers the provider API (Helix for Twitch); falls back to the cached
+     * EventSub online flag when the API is unavailable. An explicit offline
+     * notification always wins.
+     */
+    protected async isStreamStillLive(): Promise<boolean> {
+        const login = this.getLogin();
+        if (KeyValue.getInstance().getBool(`${login}.offline`)) {
+            return false;
+        }
+
+        if (this.channel) {
+            try {
+                const live = await this.channel.isLiveApi();
+                if (live) return true;
+                // Only trust a negative API response if the API is configured.
+                if (this.channel.internalId) return false;
+            } catch (error) {
+                log(
+                    LOGLEVEL.WARNING,
+                    "automator.isStreamStillLive",
+                    `Live check failed for ${login}: ${(error as Error).message}`
+                );
+            }
+        }
+
+        return KeyValue.getInstance().getBool(`${login}.online`);
+    }
+
+    /**
      * Starts the capture of the stream.
      * @param tries The number of download attempts made (optional, default is 0).
+     * @param continuation True when restarting another recording of the same live stream.
+     * @param restartCount Number of automatic restarts already performed for this live stream.
      * @returns A Promise that resolves to a boolean indicating whether the download was successful.
      * @throws An error if the channel is not found, no VOD ID is supplied, or if the download fails.
      */
-    public async download(tries = 0): Promise<boolean> {
-        // const data_title = this.getTitle();
-        const dataStarted = this.getStartDate();
+    public async download(
+        tries = 0,
+        continuation = false,
+        restartCount = 0
+    ): Promise<boolean> {
+        // A continuation is a new recording of the same live stream, so give it
+        // its own start timestamp and capture id to avoid overlapping VOD files.
+        let dataStarted = this.getStartDate();
+        if (continuation) {
+            dataStarted = new Date().toISOString();
+            KeyValue.getInstance().set(
+                `${this.getLogin()}.vod.started_at`,
+                dataStarted
+            );
+        }
         const dataId = this.getVodID();
         const dataUsername = this.getUsername();
 
@@ -820,6 +864,8 @@ export class BaseAutomator {
             );
             throw new Error("No vod id supplied");
         }
+
+        const captureId = continuation ? `${dataId}_r${restartCount}` : dataId;
 
         if (KeyValue.getInstance().has(`${this.getLogin()}.vod.id`)) {
             log(
@@ -914,7 +960,10 @@ export class BaseAutomator {
             fs.mkdirSync(folderBase, { recursive: true });
         }
 
-        if (TwitchVOD.hasVod(basename) || TwitchVOD.getVodByCaptureId(dataId)) {
+        if (
+            !continuation &&
+            (TwitchVOD.hasVod(basename) || TwitchVOD.getVodByCaptureId(dataId))
+        ) {
             log(
                 LOGLEVEL.ERROR,
                 "automator.download",
@@ -944,7 +993,7 @@ export class BaseAutomator {
         try {
             this.vod = await this.channel.createVOD(
                 path.join(folderBase, `${basename}.json`),
-                dataId
+                captureId
             );
         } catch (error) {
             log(
@@ -963,7 +1012,7 @@ export class BaseAutomator {
         // }
 
         // this.vod.json.meta = $this.payload_eventsub; // what
-        this.vod.capture_id = dataId || "1";
+        this.vod.capture_id = captureId || "1";
         this.vod.started_at = parseJSON(dataStarted);
 
         // this.vod.stream_number = this.channel.incrementStreamNumber();
@@ -1302,7 +1351,90 @@ export class BaseAutomator {
             vod: await this.vod.toAPI(),
         } as VodUpdated);
 
+        // If the capture stopped because of a transient streamer/network hiccup,
+        // EventSub may never send stream.offline. Check live status before
+        // finishing and start a separate new recording if still live.
+        const restartEnabled = Config.getInstance().cfg<boolean>(
+            "capture.restart_on_cutoff",
+            true
+        );
+        const maxRestarts = Config.getInstance().cfg<number>(
+            "capture.restart_on_cutoff_max",
+            10
+        );
+        let restartNeeded = false;
+        if (
+            restartEnabled &&
+            restartCount < maxRestarts &&
+            !this.channel?.no_capture
+        ) {
+            restartNeeded = await this.isStreamStillLive();
+            if (restartNeeded) {
+                log(
+                    LOGLEVEL.WARNING,
+                    "automator.download",
+                    `Capture for ${basename} stopped but ${this.getLogin()} is still live; another recording will be started (restart ${restartCount + 1}/${maxRestarts}).`
+                );
+            }
+        }
+
         await this.onEndDownload();
+
+        if (restartNeeded) {
+            await Sleep(10 * 1000);
+
+            if (await this.isStreamStillLive()) {
+                KeyValue.getInstance().setBool(
+                    `${this.getLogin()}.online`,
+                    true
+                );
+                KeyValue.getInstance().set(
+                    `${this.getLogin()}.vod.id`,
+                    dataId
+                );
+                KeyValue.getInstance().set(
+                    `${this.getLogin()}.vod.started_at`,
+                    new Date().toISOString()
+                );
+
+                const AutomatorCtor = this.constructor as new () => BaseAutomator;
+                const next = new AutomatorCtor();
+                next.channel = this.channel;
+                next.broadcaster_user_id = this.broadcaster_user_id;
+                next.broadcaster_user_login = this.broadcaster_user_login;
+                next.broadcaster_user_name = this.broadcaster_user_name;
+                next.force_record = this.force_record;
+
+                log(
+                    LOGLEVEL.INFO,
+                    "automator.download",
+                    `Starting another recording for ${this.getLogin()} (restart ${restartCount + 1}/${maxRestarts})`
+                );
+
+                void next
+                    .download(0, true, restartCount + 1)
+                    .then(() => {
+                        log(
+                            LOGLEVEL.INFO,
+                            "automator.download",
+                            `Restarted recording finished for ${this.getLogin()}`
+                        );
+                    })
+                    .catch((error) => {
+                        log(
+                            LOGLEVEL.ERROR,
+                            "automator.download",
+                            `Restarted recording failed for ${this.getLogin()}: ${(error as Error).message}`
+                        );
+                    });
+            } else {
+                log(
+                    LOGLEVEL.INFO,
+                    "automator.download",
+                    `${this.getLogin()} went offline during the restart delay, not starting another recording.`
+                );
+            }
+        }
 
         return true;
     }
@@ -1550,7 +1682,8 @@ export class BaseAutomator {
             if (
                 KeyValue.getInstance().getBool(
                     `${this.broadcaster_user_login}.online`
-                )
+                ) &&
+                !Config.getInstance().cfg("capture.restart_on_cutoff", true)
             ) {
                 this.fallbackCapture()
                     .then(() => {
