@@ -390,7 +390,7 @@ export const settingsFields = createSettingsFields({
         group: "Capture",
         text: "Maximum automatic restarts per live stream",
         type: "number",
-        default: 10,
+        default: 50,
         help: "Safety limit to prevent endless restart loops if live status cannot be confirmed",
     },
 
