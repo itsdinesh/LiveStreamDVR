@@ -829,13 +829,15 @@ export class BaseAutomator {
      * @param tries The number of download attempts made (optional, default is 0).
      * @param continuation True when restarting another recording of the same live stream.
      * @param restartCount Number of automatic restarts already performed for this live stream.
+     * @param folderOverride Folder of the original recording, so continuations stay grouped together.
      * @returns A Promise that resolves to a boolean indicating whether the download was successful.
      * @throws An error if the channel is not found, no VOD ID is supplied, or if the download fails.
      */
     public async download(
         tries = 0,
         continuation = false,
-        restartCount = 0
+        restartCount = 0,
+        folderOverride?: string
     ): Promise<boolean> {
         // A continuation is a new recording of the same live stream, so give it
         // its own start timestamp and capture id to avoid overlapping VOD files.
@@ -947,10 +949,18 @@ export class BaseAutomator {
         // pre-calculate season and episode
         this.applySeasonEpisode();
 
-        const basename = this.vodBasenameTemplate();
+        // folder base depends on vod season/episode now, except continuations
+        // which stay in the original recording's folder.
+        const folderBase = folderOverride || this.fulldir();
 
-        // folder base depends on vod season/episode now
-        const folderBase = this.fulldir();
+        let basename = this.vodBasenameTemplate();
+        if (
+            continuation &&
+            fs.existsSync(path.join(folderBase, `${basename}.json`))
+        ) {
+            basename = `${basename}_r${restartCount}`;
+        }
+
         if (!fs.existsSync(folderBase)) {
             log(
                 LOGLEVEL.DEBUG,
@@ -1412,7 +1422,7 @@ export class BaseAutomator {
                 );
 
                 void next
-                    .download(0, true, restartCount + 1)
+                    .download(0, true, restartCount + 1, this.vod?.directory)
                     .then(() => {
                         log(
                             LOGLEVEL.INFO,
